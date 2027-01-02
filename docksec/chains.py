@@ -242,13 +242,17 @@ def _is_true(value) -> bool:
 
 
 def _split_short_volume(spec: str) -> List[str]:
-    """Split a short-syntax volume at colons outside Compose interpolations."""
+    """Split a short-syntax volume at colons outside balanced ``${...}`` interpolations.
+
+    Unbalanced ``${`` openers without a matching ``}`` are treated as literal
+    text so colons still delimit ``source:target[:mode]`` predictably.
+    """
     parts = []
     current = []
     brace_depth = 0
     index = 0
     while index < len(spec):
-        if spec[index:index + 2] == "${":
+        if spec[index:index + 2] == "${" and "}" in spec[index + 2:]:
             brace_depth += 1
             current.extend(("$", "{"))
             index += 2
@@ -314,13 +318,13 @@ def _mounts_docker_socket(entry) -> bool:
     Matches known rootful and rootless socket paths (``/var/run/docker.sock``,
     ``/run/docker.sock``, ``/run/user/<uid>/.../docker.sock``), explicit home
     paths (``~/.docker/run/docker.sock``, ``$HOME/.docker/run/docker.sock``),
-    ``$XDG_RUNTIME_DIR`` socket mounts, ``${VAR:-default}`` / ``${VAR-default}``
-    fallbacks resolving to a socket, and conservative variable heuristics
-    (bare ``*DOCKER*SOCK``/``*DOCKER*SOCKET`` names or ``${VAR}/.../docker.sock``).
+    ``$XDG_RUNTIME_DIR/.../docker.sock`` mounts, ``${VAR:-default}`` /
+    ``${VAR-default}`` fallbacks resolving to a socket, and bare socket-named
+    variables (``*DOCKER*SOCK`` / ``*DOCKER*SOCKET``).
 
-    Trade-off: relative host paths (such as ``./docker.sock`` or ``../run/docker.sock``)
-    and container-side targets are intentionally excluded because relative paths
-    resolve against the Compose project directory rather than the host root.
+    Trade-off: relative host paths (such as ``./docker.sock`` or ``../run/docker.sock``),
+    arbitrary ``${DIR}/docker.sock`` prefixes, and container-side targets are
+    intentionally excluded to prevent false positives on local project sockets.
     """
     parsed = _parse_volume(entry)
     if not parsed:
@@ -358,7 +362,7 @@ def _mounts_docker_socket(entry) -> bool:
             resolved = posixpath.join(default_val, suffix) if suffix else default_val
             return is_socket_source(resolved)
 
-        # 3. Conservative handling for interpolated variable sources ($VAR / ${VAR} / ${VAR}/...)
+        # 3. Variables known to point at a runtime dir, HOME, or Docker socket
         var_prefix = re.fullmatch(
             r"(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\})(?:/(.*))?",
             candidate,
@@ -368,9 +372,7 @@ def _mounts_docker_socket(entry) -> bool:
             suffix = var_prefix.group(3)
             if suffix is None:
                 upper = var_name.upper()
-                return var_name == "XDG_RUNTIME_DIR" or (
-                    "DOCKER" in upper and upper.endswith(("SOCK", "SOCKET"))
-                )
+                return "DOCKER" in upper and upper.endswith(("SOCK", "SOCKET"))
             norm_suffix = posixpath.normpath(suffix.lstrip("/"))
             if norm_suffix.startswith(".."):
                 return False
@@ -378,7 +380,7 @@ def _mounts_docker_socket(entry) -> bool:
                 return re.fullmatch(r"(?:[^/]+/)*docker\.sock", norm_suffix) is not None
             if var_name == "HOME" and norm_suffix == ".docker/run/docker.sock":
                 return True
-            return norm_suffix == "docker.sock" or norm_suffix.endswith("/docker.sock")
+            return False
 
         # 4. Absolute host paths only (relative paths resolve against the compose directory)
         if candidate.startswith("/"):

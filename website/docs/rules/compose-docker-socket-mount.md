@@ -85,6 +85,6 @@ ignores:
 DockSec inspects only the host-side mount source (ignoring container-side targets) and flags:
 - Known rootful and rootless host paths (`/var/run/docker.sock`, `/run/docker.sock`, `/run/user/<uid>/.../docker.sock`, `~/.docker/run/docker.sock`, and `$HOME/.docker/run/docker.sock`).
 - `${VAR:-default}` and `${VAR-default}` interpolations whose fallback resolves to a Docker socket.
-- Conservative variable-based sources: `$XDG_RUNTIME_DIR` (bare or with a `docker.sock` subpath), bare variables whose name contains `DOCKER` and ends in `SOCK` or `SOCKET` (such as `$DOCKER_SOCK` or `${DOCKER_HOST_SOCK}`), and `${VAR}/.../docker.sock` paths.
+- Known runtime/socket variables: `$XDG_RUNTIME_DIR/.../docker.sock` (requiring a `docker.sock` subpath) and bare variables whose name contains `DOCKER` and ends in `SOCK` or `SOCKET` (such as `$DOCKER_SOCK` or `${DOCKER_HOST_SOCK}`). Arbitrary `${DIR}/docker.sock` prefixes are not guessed.
 
-**Trade-off:** Relative host paths (such as `./docker.sock` or `../var/run/docker.sock`) are intentionally not flagged because their target depends on the Compose project directory rather than the host root; a relative symlink pointing to the host socket will therefore not trigger this rule.
+**Severity & trade-offs:** Rootless Docker sockets keep `CRITICAL` severity because mounting the daemon socket still grants full container control and access to any files or privileges available to the rootless daemon user. Relative host paths (such as `./docker.sock` or `../var/run/docker.sock`) are intentionally not flagged because their target depends on the Compose project directory rather than the host root.

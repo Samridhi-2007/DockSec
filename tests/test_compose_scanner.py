@@ -917,7 +917,6 @@ def _rule_ids(tmp_path, service_yaml):
     ("$DOCKER_SOCK:/s", "compose-docker-socket-mount"),
     ("'${DOCKER_HOST_SOCK}:/s'", "compose-docker-socket-mount"),
     ("{type: bind, source: '${DOCKER_HOST_SOCK}', target: /s}", "compose-docker-socket-mount"),
-    ("'${CUSTOM_DIR}/docker.sock:/s'", "compose-docker-socket-mount"),
     ("'${XDG_RUNTIME_DIR}/docker.sock:/var/run/docker.sock'", "compose-docker-socket-mount"),
 ])
 def test_host_mount_is_found_in_every_spelling(tmp_path, volume, rule_id):
@@ -951,6 +950,10 @@ def test_host_mount_is_found_in_every_spelling(tmp_path, volume, rule_id):
     "run/docker.sock:/s",
     "/tmp/harmless:/var/run/docker.sock",
     "/~/.docker/run/docker.sock:/s",
+    "'${CUSTOM_DIR}/docker.sock:/s'",
+    "'${BUILD_DIR}/docker.sock:/s'",
+    "$XDG_RUNTIME_DIR:/s",
+    "'${XDG_RUNTIME_DIR}/other.sock:/s'",
     "'${DOCKER_SOCK:?required}:/s'",
     "'${DOCKER_SOCK:+/var/run/docker.sock}:/s'",
     "${XDG_RUNTIME_DIR:-/tmp}/docker.sock:/s",
@@ -2061,17 +2064,31 @@ def test_non_socket_run_user_paths_are_not_docker_socket_mounts(tmp_path, volume
     assert "compose-sensitive-host-mount" in ids
 
 
+@pytest.mark.parametrize("spec, expected", [
+    ("/var/run/docker.sock:/s", ["/var/run/docker.sock", "/s"]),
+    ("/etc:/e:ro,z", ["/etc", "/e", "ro,z"]),
+    ("${HOST_ETC:-/etc}:/e:ro,z", ["${HOST_ETC:-/etc}", "/e", "ro,z"]),
+    ("${A:-${B:-/etc}}:/e:ro", ["${A:-${B:-/etc}}", "/e", "ro"]),
+    (r"C:\var\run\docker.sock:/s", [r"C:\var\run\docker.sock", "/s"]),
+    ("C:/data:/data:ro,z", ["C:/data", "/data", "ro,z"]),
+    ("${UNCLOSED:/data:/app:ro", ["${UNCLOSED", "/data", "/app", "ro"]),
+    ("${UNCLOSED:/var/run/docker.sock:/s", ["${UNCLOSED", "/var/run/docker.sock", "/s"]),
+])
+def test_split_short_volume_cases(spec, expected):
+    from docksec.chains import _split_short_volume
+
+    assert _split_short_volume(spec) == expected
+
+
 def test_parse_volume_consumers_with_interpolations_and_modes(tmp_path):
     from docksec.chains import (
         _mounts_docker_socket,
         _parse_volume,
         _sensitive_host_mounts,
-        _split_short_volume,
     )
 
-    # Unbalanced brace does not split on inner colons and does not falsely trigger rules
-    assert _split_short_volume("${UNCLOSED:/data:/app:ro") == ["${UNCLOSED:/data:/app:ro"]
-    assert _parse_volume("${UNCLOSED:/var/run/docker.sock:/s") == ("${UNCLOSED:/var/run/docker.sock:/s", False)
+    # Unbalanced ${ falls back to standard colon splitting so source/target stay separated
+    assert _parse_volume("${UNCLOSED:/var/run/docker.sock:/s") == ("${UNCLOSED", False)
     assert not _mounts_docker_socket("${UNCLOSED:/var/run/docker.sock:/s")
     assert _sensitive_host_mounts({"volumes": ["${UNCLOSED:/etc:/e:ro"]}) == []
 
