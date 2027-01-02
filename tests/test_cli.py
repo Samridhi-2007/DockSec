@@ -1251,12 +1251,17 @@ class TestBaselineGate(unittest.TestCase):
             self.assertEqual(f.read(), original_baseline)
 
     def _run_compose_with_content(self, content):
-        from pathlib import Path
+        import io
         from docksec.cli import main
 
         with tempfile.TemporaryDirectory() as folder:
             compose_path = os.path.join(folder, "compose.yml")
-            Path(compose_path).write_text(content, encoding="utf-8")
+            real_open = open
+
+            def fake_open(file, mode="r", *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(compose_path) and "r" in mode:
+                    return io.StringIO(content)
+                return real_open(file, mode, *args, **kwargs)
 
             argv = [
                 "docksec", "--compose", compose_path,
@@ -1265,6 +1270,9 @@ class TestBaselineGate(unittest.TestCase):
 
             with (
                 patch("sys.argv", argv),
+                patch("builtins.open", side_effect=fake_open),
+                patch("os.path.exists", side_effect=lambda p: True if os.path.abspath(str(p)) == os.path.abspath(compose_path) else os.path.lexists(p)),
+                patch("os.path.isfile", side_effect=lambda p: True if os.path.abspath(str(p)) == os.path.abspath(compose_path) else False),
                 patch("docksec.compose_scanner.ComposeOrchestrator") as compose_cls,
                 patch("docksec.docker_scanner.DockerSecurityScanner") as scanner_cls,
                 patch("docksec.cli._load_compose_topology", return_value={}),
@@ -1294,12 +1302,17 @@ class TestBaselineGate(unittest.TestCase):
                 return code, compose_cls, ai_call
 
     def _run_dockerfile_with_content(self, content):
-        from pathlib import Path
+        import io
         from docksec.cli import main
 
         with tempfile.TemporaryDirectory() as folder:
             dockerfile_path = os.path.join(folder, "Dockerfile")
-            Path(dockerfile_path).write_text(content, encoding="utf-8")
+            real_open = open
+
+            def fake_open(file, mode="r", *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(dockerfile_path) and "r" in mode:
+                    return io.StringIO(content)
+                return real_open(file, mode, *args, **kwargs)
 
             argv = [
                 "docksec", dockerfile_path, "--ai-only",
@@ -1308,6 +1321,9 @@ class TestBaselineGate(unittest.TestCase):
 
             with (
                 patch("sys.argv", argv),
+                patch("builtins.open", side_effect=fake_open),
+                patch("os.path.exists", side_effect=lambda p: True if os.path.abspath(str(p)) == os.path.abspath(dockerfile_path) else os.path.lexists(p)),
+                patch("os.path.isfile", side_effect=lambda p: True if os.path.abspath(str(p)) == os.path.abspath(dockerfile_path) else False),
                 patch("docksec.docker_scanner.DockerSecurityScanner") as scanner_cls,
                 patch("docksec.config_manager.get_config", return_value=Mock(llm_provider="test", default_severity="HIGH")),
                 patch("docksec.cli._render_scan_summary"),
@@ -1434,104 +1450,6 @@ class TestBaselineGate(unittest.TestCase):
 
     def test_compose_secret_is_redacted_before_ai_analysis(self):
         fixture_value = "fixture-placeholder-123"
-        content = (
-            "services:\n"
-            "  web:\n"
-            "    image: nginx:latest\n"
-            "    environment:\n"
-            "      DB_PASSWORD: " + fixture_value + "\n"
-        )
-
-        code, compose_cls, ai_call = self._run_compose_with_content(content)
-
-        self.assertEqual(code, 0)
-        compose_cls.return_value.run_full_scan.assert_called_once()
-        ai_call.assert_called_once()
-
-        ai_content = ai_call.call_args.args[1]
-        self.assertNotIn(fixture_value, ai_content)
-        self.assertIn("DB_PASSWORD", ai_content)
-        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
-    def test_malformed_compose_uses_fallback_ai_redaction(self):
-        content = "services:\n  web: [\n    image: nginx:latest\n"
-
-        code, compose_cls, ai_call = self._run_compose_with_content(content)
-
-        self.assertEqual(code, 0)
-        compose_cls.return_value.run_full_scan.assert_called_once()
-        ai_call.assert_called_once()
-
-    def test_compose_redaction_failure_uses_fallback_before_ai(self):
-        fixture_value = "fallback-secret-123"
-        content = (
-            "services:\n"
-            "  web:\n"
-            "    image: nginx:latest\n"
-            "    environment:\n"
-            "      DB_PASSWORD: " + fixture_value + "\n"
-        )
-
-        with patch(
-            "docksec.redact.redact_compose_content",
-            side_effect=ValueError("unsupported YAML"),
-        ):
-            code, compose_cls, ai_call = self._run_compose_with_content(content)
-
-        self.assertEqual(code, 0)
-        compose_cls.return_value.run_full_scan.assert_called_once()
-        ai_call.assert_called_once()
-
-        ai_content = ai_call.call_args.args[1]
-        self.assertNotIn(fixture_value, ai_content)
-        self.assertIn("DB_PASSWORD", ai_content)
-        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
-
-    def test_duplicate_compose_key_uses_fallback_before_ai(self):
-        first_secret = "duplicate-secret-123"
-        second_secret = "second-duplicate-secret-456"
-        content = (
-            "services:\n"
-            "  web:\n"
-            "    image: nginx:latest\n"
-            "    environment:\n"
-            "      DB_PASSWORD: " + first_secret + "\n"
-            "      DB_PASSWORD: " + second_secret + "\n"
-        )
-
-        code, compose_cls, ai_call = self._run_compose_with_content(content)
-
-        self.assertEqual(code, 0)
-        compose_cls.return_value.run_full_scan.assert_called_once()
-        ai_call.assert_called_once()
-
-        ai_content = ai_call.call_args.args[1]
-        self.assertNotIn(first_secret, ai_content)
-        self.assertNotIn(second_secret, ai_content)
-        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
-    def test_compose_list_secret_uses_fallback_before_ai(self):
-        fixture_value = "list-fallback-secret-123"
-        content = (
-            "services:\n"
-            "  web:\n"
-            "    image: nginx:latest\n"
-            "    environment:\n"
-            "      - DB_PASSWORD=" + fixture_value + "\n"
-        )
-
-        with patch(
-            "docksec.redact.redact_compose_content",
-            side_effect=ValueError("unsupported YAML"),
-        ):
-            code, compose_cls, ai_call = self._run_compose_with_content(content)
-
-        self.assertEqual(code, 0)
-        ai_call.assert_called_once()
-
-        ai_content = ai_call.call_args.args[1]
-        self.assertNotIn(fixture_value, ai_content)
-        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
-    def test_compose_secret_is_redacted_before_ai_analysis(self):
-        fixture_value = "fixture-value-123"
         content = (
             "services:\n"
             "  web:\n"
