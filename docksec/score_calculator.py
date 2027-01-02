@@ -61,6 +61,9 @@ logger = get_custom_logger(__name__)
 #      scored, as in a single-file scan
 #  18: plaintext secrets in the build args of a compose service are scored like
 #      those in its environment
+#  19: Docker socket mount detection inspects only the host source path and
+#      recognizes rootless socket paths while ignoring container destinations
+#      and unresolvable relative/variable guesses
 #
 # Priority tiers are not a scoring input: EPSS and CISA KEV annotation run
 # before scoring in the CLI and set Priority (KEV forces Fix Now), but the
@@ -68,7 +71,7 @@ logger = get_custom_logger(__name__)
 # changes the fix order, never the score, and adding those signals needed
 # no version bump. Pinned by
 # test_priority_and_exploitation_signals_do_not_move_the_score.
-SCORE_VERSION = 18
+SCORE_VERSION = 19
 
 
 class SecurityScoreCalculator:
