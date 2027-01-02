@@ -1414,11 +1414,15 @@ class TestBaselineGate(unittest.TestCase):
             "      DB_PASSWORD: " + second_val + "\n"
         )
 
-        code, compose_cls, ai_call = self._run_compose_with_content(content)
+        with patch("docksec.output.warn") as warn_call:
+            code, compose_cls, ai_call = self._run_compose_with_content(content)
 
         self.assertEqual(code, 0)
         compose_cls.return_value.run_full_scan.assert_called_once()
         ai_call.assert_called_once()
+        self.assertTrue(
+            any("fallback secret redaction" in str(c.args[0]) for c in warn_call.call_args_list)
+        )
 
         ai_content = ai_call.call_args.args[1]
         self.assertNotIn(first_val, ai_content)

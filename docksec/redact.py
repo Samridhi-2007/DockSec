@@ -422,11 +422,6 @@ _SHELL_REFERENCE = re.compile(r"\$(?:\w+|\{\w+\}|\(\s*cat\s+[\w./-]+\s*\))")
 
 
 def _is_placeholder(value: str) -> bool:
-    text = str(value).strip()
-    if REDACTED in text:
-        return True
-    if text.startswith("*") and len(text) > 1 and not any(ch.isspace() for ch in text):
-        return True
     """Interpolations and empty values carry no secret material."""
     stripped = value.strip().strip("\"'")
     return not stripped or _PURE_REFERENCE.fullmatch(stripped) is not None
@@ -567,8 +562,11 @@ def _compose_yaml_helpers():
 def redact_compose_content(content: str) -> Tuple[str, int]:
     """Redact Compose secrets using YAML source positions.
 
-    Raises ValueError when YAML is malformed or source positions are
-    ambiguous. Original formatting is preserved.
+    Credential-bearing mapping keys (such as ``auth`` or ``credentials``)
+    propagate ``secret_context`` fail-closed across their nested scalars,
+    while non-secret mappings remain visible. YAML aliases are preserved, and
+    a second regex pass catches inline flags or URL passwords in non-secret
+    fields. Raises ``ValueError`` when YAML is malformed or ambiguous.
     """
     try:
         (
@@ -591,6 +589,7 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     replacements = []
     known_secrets = set()
     secret_lines = set()
+    protected_lines = set()
 
     scalar_tokens = {
         token.start_mark.index: token
@@ -625,7 +624,9 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
             quote = raw[0] if raw.startswith(("'", '"')) and raw.endswith(raw[0]) else '"'
             replacement = f"{quote}{REDACTED}{quote}"
         replacements.append((start, end, replacement))
-        secret_lines.add(content.count("\n", 0, start))
+        line_no = content.count("\n", 0, start)
+        secret_lines.add(line_no)
+        protected_lines.add(line_no)
         if secret:
             known_secrets.add(secret)
 
@@ -646,7 +647,7 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
                 value,
                 re.DOTALL,
             )
-            if match and _SECRET_KEY.search(match.group(1)):
+            if match and is_redactable_env_key(match.group(1)):
                 secret = match.group(2)
                 if not _is_placeholder(secret):
                     value_start = start + len(raw) - len(raw.lstrip())
@@ -672,19 +673,20 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
         if updated != value:
             add_replacement(start, end, value, yaml_scalar=True)
 
-
     def walk(node, secret_context=False):
         if isinstance(node, MappingNode):
             for key, value in node.value:
                 key_is_secret = secret_context or (
                     isinstance(key, ScalarNode)
-                    and bool(_SECRET_KEY.search(str(key.value)))
+                    and is_redactable_env_key(str(key.value))
                 )
 
                 if isinstance(value, ScalarNode):
                     inspect_scalar(value, secret_key=key_is_secret)
                 elif isinstance(value, (MappingNode, SequenceNode)):
                     walk(value, secret_context=key_is_secret)
+                elif value.__class__.__name__ == "AliasNode":
+                    protected_lines.add(content.count("\n", 0, value.start_mark.index))
 
         elif isinstance(node, SequenceNode):
             for child in node.value:
@@ -694,9 +696,10 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
                         secret_key=secret_context,
                         assignment=not secret_context,
                     )
+                elif child.__class__.__name__ == "AliasNode":
+                    protected_lines.add(content.count("\n", 0, child.start_mark.index))
                 else:
                     walk(child, secret_context=secret_context)
-
 
     try:
         walk(root)
@@ -734,10 +737,19 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     except Exception as exc:
         raise ValueError("Cannot safely redact Compose YAML") from exc
 
-    # Run regex redaction as a second pass to catch inline CLI flags, ENV lines,
-    # and URL userinfo inside non-secret-keyed scalar values.
-    result, extra_count = redact_content(result)
-    return result, len(replacements) + extra_count
+    # Second pass over lines not already handled as YAML scalars/aliases so
+    # inline flags (--password=...) or URL credentials in non-secret fields are caught.
+    extra_count = 0
+    final_lines = []
+    for idx, line in enumerate(result.split("\n")):
+        if idx in protected_lines:
+            final_lines.append(line)
+        else:
+            masked_line, line_count = redact_content(line)
+            final_lines.append(masked_line)
+            extra_count += line_count
+
+    return "\n".join(final_lines), len(replacements) + extra_count
 
 
 def redact_content(content: str) -> Tuple[str, int]:
@@ -772,7 +784,11 @@ def redact_content(content: str) -> Tuple[str, int]:
     index = 0
     while index < len(source_lines):
         header = _ASSIGN_COLON.match(source_lines[index])
-        if header and is_redactable_env_key(header.group("key")):
+        if (
+            header
+            and header.group("key").upper() not in ("FROM", "RUN", "CMD", "LABEL", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT", "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL")
+            and is_redactable_env_key(header.group("key"))
+        ):
             indicator = (header.group("val") or "").strip()
             if re.fullmatch(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?", indicator):
                 parent_indent = len(source_lines[index]) - len(
@@ -795,9 +811,6 @@ def redact_content(content: str) -> Tuple[str, int]:
 
     lines = []
     for line in source_lines:
-        if REDACTED in line:
-            lines.append(line)
-            continue
         m = _ASSIGN_LIST_ITEM.match(line)
         cm = _ASSIGN_COLON.match(line) if not m else None
         if (

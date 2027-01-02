@@ -970,3 +970,22 @@ def test_detection_skips_official_image_password_switches():
 def test_underscore_only_name_is_not_a_secret():
     assert not is_secret_env_key("___")
     assert not is_redactable_env_key("___")
+
+
+def test_redacts_secret_starting_with_asterisk():
+    text, count = redact_content("DB_PASSWORD=*hunter2\n")
+    assert count == 1
+    assert "*hunter2" not in text
+    assert REDACTED in text
+
+    yaml_text, yaml_count = redact_compose_content("environment:\n  DB_PASSWORD: \"*pass123\"\n")
+    assert yaml_count == 1
+    assert "*pass123" not in yaml_text
+    assert REDACTED in yaml_text
+
+
+def test_redacts_two_secrets_on_same_line():
+    text, count = redact_content("DB_PASSWORD=first_secret # backup_password=second_secret\n")
+    assert count == 2
+    assert "first_secret" not in text
+    assert "second_secret" not in text
