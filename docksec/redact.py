@@ -589,7 +589,11 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     replacements = []
     known_secrets = set()
     secret_lines = set()
-    protected_lines = set()
+    protected_lines = {
+        token.start_mark.line
+        for token in tokens
+        if token.__class__.__name__ == "AliasToken"
+    }
 
     scalar_tokens = {
         token.start_mark.index: token
