@@ -309,7 +309,19 @@ def _normalize_posix_path(path: str) -> str:
 
 
 def _mounts_docker_socket(entry) -> bool:
-    """Return True if the host source is a Docker socket (short or long syntax)."""
+    """Return True if the host source is a Docker socket (short or long syntax).
+
+    Matches known rootful and rootless socket paths (``/var/run/docker.sock``,
+    ``/run/docker.sock``, ``/run/user/<uid>/.../docker.sock``), explicit home
+    paths (``~/.docker/run/docker.sock``, ``$HOME/.docker/run/docker.sock``),
+    ``$XDG_RUNTIME_DIR`` socket mounts, ``${VAR:-default}`` / ``${VAR-default}``
+    fallbacks resolving to a socket, and conservative variable heuristics
+    (bare ``*DOCKER*SOCK``/``*DOCKER*SOCKET`` names or ``${VAR}/.../docker.sock``).
+
+    Trade-off: relative host paths (such as ``./docker.sock`` or ``../run/docker.sock``)
+    and container-side targets are intentionally excluded because relative paths
+    resolve against the Compose project directory rather than the host root.
+    """
     parsed = _parse_volume(entry)
     if not parsed:
         return False

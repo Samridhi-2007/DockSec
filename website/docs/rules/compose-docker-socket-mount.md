@@ -82,4 +82,9 @@ ignores:
 - Implementation: [`docksec/compose_scanner.py`](https://github.com/OWASP/DockSec/blob/main/docksec/compose_scanner.py)
 - [All compose rules](index.md) - [Exploit chains](../exploit-chains.md)
 
-Statically resolvable defaults (`${VAR:-/var/run/docker.sock}`, `${VAR-/var/run/docker.sock}`) and known runtime/home paths (`$XDG_RUNTIME_DIR`, `~/.docker/run/docker.sock`, `$HOME/.docker/run/docker.sock`) are inspected, while unresolvable variables and relative paths are not guessed.
+DockSec inspects only the host-side mount source (ignoring container-side targets) and flags:
+- Known rootful and rootless host paths (`/var/run/docker.sock`, `/run/docker.sock`, `/run/user/<uid>/.../docker.sock`, `~/.docker/run/docker.sock`, and `$HOME/.docker/run/docker.sock`).
+- `${VAR:-default}` and `${VAR-default}` interpolations whose fallback resolves to a Docker socket.
+- Conservative variable-based sources: `$XDG_RUNTIME_DIR` (bare or with a `docker.sock` subpath), bare variables whose name contains `DOCKER` and ends in `SOCK` or `SOCKET` (such as `$DOCKER_SOCK` or `${DOCKER_HOST_SOCK}`), and `${VAR}/.../docker.sock` paths.
+
+**Trade-off:** Relative host paths (such as `./docker.sock` or `../var/run/docker.sock`) are intentionally not flagged because their target depends on the Compose project directory rather than the host root; a relative symlink pointing to the host socket will therefore not trigger this rule.
