@@ -309,7 +309,7 @@ def _normalize_posix_path(path: str) -> str:
 
 
 def _mounts_docker_socket(entry) -> bool:
-    """Return True if the host source is a statically resolvable Docker socket."""
+    """Return True if the host source is a Docker socket (short or long syntax)."""
     parsed = _parse_volume(entry)
     if not parsed:
         return False
@@ -326,7 +326,7 @@ def _mounts_docker_socket(entry) -> bool:
             ) is not None
         )
 
-    def is_static_socket(candidate: str) -> bool:
+    def is_socket_source(candidate: str) -> bool:
         candidate = candidate.rstrip("/")
         if not candidate:
             return False
@@ -344,9 +344,9 @@ def _mounts_docker_socket(entry) -> bool:
             default_val = var_default.group(1).rstrip("/")
             suffix = (var_default.group(2) or "").lstrip("/")
             resolved = posixpath.join(default_val, suffix) if suffix else default_val
-            return is_static_socket(resolved)
+            return is_socket_source(resolved)
 
-        # 3. Known runtime/home environment variables ($XDG_RUNTIME_DIR, $HOME)
+        # 3. Conservative handling for interpolated variable sources ($VAR / ${VAR} / ${VAR}/...)
         var_prefix = re.fullmatch(
             r"(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\})(?:/(.*))?",
             candidate,
@@ -354,18 +354,19 @@ def _mounts_docker_socket(entry) -> bool:
         if var_prefix:
             var_name = var_prefix.group(1) or var_prefix.group(2)
             suffix = var_prefix.group(3)
-            if var_name == "XDG_RUNTIME_DIR":
-                if suffix is None:
-                    return True
-                norm_suffix = posixpath.normpath(suffix.lstrip("/"))
-                return (
-                    not norm_suffix.startswith("..")
-                    and re.fullmatch(r"(?:[^/]+/)*docker\.sock", norm_suffix) is not None
+            if suffix is None:
+                upper = var_name.upper()
+                return var_name == "XDG_RUNTIME_DIR" or (
+                    "DOCKER" in upper and upper.endswith(("SOCK", "SOCKET"))
                 )
-            if var_name == "HOME" and suffix is not None:
-                norm_suffix = posixpath.normpath(suffix.lstrip("/"))
-                return not norm_suffix.startswith("..") and norm_suffix == ".docker/run/docker.sock"
-            return False
+            norm_suffix = posixpath.normpath(suffix.lstrip("/"))
+            if norm_suffix.startswith(".."):
+                return False
+            if var_name == "XDG_RUNTIME_DIR":
+                return re.fullmatch(r"(?:[^/]+/)*docker\.sock", norm_suffix) is not None
+            if var_name == "HOME" and norm_suffix == ".docker/run/docker.sock":
+                return True
+            return norm_suffix == "docker.sock" or norm_suffix.endswith("/docker.sock")
 
         # 4. Absolute host paths only (relative paths resolve against the compose directory)
         if candidate.startswith("/"):
@@ -373,7 +374,7 @@ def _mounts_docker_socket(entry) -> bool:
 
         return False
 
-    return is_static_socket(source)
+    return is_socket_source(source)
 
 
 def _is_sensitive_host_path(source: str) -> bool:
