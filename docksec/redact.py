@@ -15,10 +15,6 @@ import re
 from bisect import bisect_left, bisect_right
 from typing import List, Tuple
 
-from ruamel.yaml import YAML
-from ruamel.yaml.scanner import RoundTripScanner
-from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
-
 REDACTED = "[REDACTED-BY-DOCKSEC]"
 
 # Key names that suggest the assigned value is a secret. Used fail-closed by
@@ -426,6 +422,11 @@ _SHELL_REFERENCE = re.compile(r"\$(?:\w+|\{\w+\}|\(\s*cat\s+[\w./-]+\s*\))")
 
 
 def _is_placeholder(value: str) -> bool:
+    text = str(value).strip()
+    if REDACTED in text:
+        return True
+    if text.startswith("*") and len(text) > 1 and not any(ch.isspace() for ch in text):
+        return True
     """Interpolations and empty values carry no secret material."""
     stripped = value.strip().strip("\"'")
     return not stripped or _PURE_REFERENCE.fullmatch(stripped) is not None
@@ -516,42 +517,51 @@ def has_url_password(value: str) -> bool:
 
 
 
-class _TrackingRoundTripScanner(RoundTripScanner):
-    """Capture exact source spans for YAML comments."""
+def _compose_yaml_helpers():
+    """Lazily import ruamel.yaml so non-Compose redaction works without it."""
+    from ruamel.yaml import YAML
+    from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
+    from ruamel.yaml.scanner import RoundTripScanner
 
-    def __init__(self, loader=None):
-        super().__init__(loader)
-        self.comment_spans = []
+    class _TrackingRoundTripScanner(RoundTripScanner):
+        """Capture exact source spans for YAML comments."""
 
-    def fetch_comment(self, comment):
-        if comment is not None:
-            _, start, end = comment
-            self.comment_spans.append((start.index, end.index))
-        return super().fetch_comment(comment)
+        def __init__(self, loader=None):
+            super().__init__(loader)
+            self.comment_spans = []
 
+        def fetch_comment(self, comment):
+            if comment is not None:
+                _, start, end = comment
+                self.comment_spans.append((start.index, end.index))
+            return super().fetch_comment(comment)
 
-def _scan_compose_comments(content: str) -> List[Tuple[int, int]]:
-    """Return exact source spans of comments in a YAML document."""
-    yaml = YAML(typ="rt")
-    yaml.Scanner = _TrackingRoundTripScanner
-    list(yaml.scan(content))
-    return yaml.scanner.comment_spans
+    def _scan_compose_comments(content: str) -> List[Tuple[int, int]]:
+        yaml = YAML(typ="rt")
+        yaml.Scanner = _TrackingRoundTripScanner
+        list(yaml.scan(content))
+        return yaml.scanner.comment_spans
 
+    def _compose_scalar_tokens(content: str):
+        yaml = YAML(typ="rt")
+        return list(yaml.scan(content))
 
-def _compose_scalar_tokens(content: str):
-    """Return scalar tokens with exact source positions."""
-    yaml = YAML(typ="rt")
-    return list(yaml.scan(content))
+    def _compose_yaml_nodes(content: str):
+        validator = YAML(typ="rt")
+        validator.allow_duplicate_keys = False
+        validator.load(content)
 
+        parser = YAML(typ="rt")
+        return parser.compose(content)
 
-def _compose_yaml_nodes(content: str):
-    """Parse and validate Compose YAML, rejecting duplicate keys."""
-    validator = YAML(typ="rt")
-    validator.allow_duplicate_keys = False
-    validator.load(content)
-
-    parser = YAML(typ="rt")
-    return parser.compose(content)
+    return (
+        MappingNode,
+        ScalarNode,
+        SequenceNode,
+        _scan_compose_comments,
+        _compose_scalar_tokens,
+        _compose_yaml_nodes,
+    )
 
 
 def redact_compose_content(content: str) -> Tuple[str, int]:
@@ -561,6 +571,14 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     ambiguous. Original formatting is preserved.
     """
     try:
+        (
+            MappingNode,
+            ScalarNode,
+            SequenceNode,
+            _scan_compose_comments,
+            _compose_scalar_tokens,
+            _compose_yaml_nodes,
+        ) = _compose_yaml_helpers()
         root = _compose_yaml_nodes(content)
         tokens = _compose_scalar_tokens(content)
         comments = _scan_compose_comments(content)
@@ -716,7 +734,10 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     except Exception as exc:
         raise ValueError("Cannot safely redact Compose YAML") from exc
 
-    return result, len(replacements)
+    # Run regex redaction as a second pass to catch inline CLI flags, ENV lines,
+    # and URL userinfo inside non-secret-keyed scalar values.
+    result, extra_count = redact_content(result)
+    return result, len(replacements) + extra_count
 
 
 def redact_content(content: str) -> Tuple[str, int]:
@@ -774,6 +795,9 @@ def redact_content(content: str) -> Tuple[str, int]:
 
     lines = []
     for line in source_lines:
+        if REDACTED in line:
+            lines.append(line)
+            continue
         m = _ASSIGN_LIST_ITEM.match(line)
         cm = _ASSIGN_COLON.match(line) if not m else None
         if (

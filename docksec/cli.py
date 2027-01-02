@@ -1170,39 +1170,25 @@ def _main_impl(audit_state: _AuditState) -> int:
         # Keys stay visible so the model can still flag exposed credentials;
         # the secret material itself is masked.
         if not args.no_redact:
-            if run_compose_analysis:
-                from docksec.redact import redact_compose_content
+            from docksec.redact import redact_compose_content, redact_content
 
+            if run_compose_analysis:
                 try:
                     ai_file_content, redacted_count = redact_compose_content(ai_file_content)
-                except ValueError:
-                    from docksec.redact import redact_content
-
+                except Exception:
                     ai_file_content, redacted_count = redact_content(ai_file_content)
                     output.warn(
                         "Compose YAML redaction could not be applied; "
                         "using fallback secret redaction for AI analysis."
                     )
-                    if redacted_count:
-                        output.info(
-                            f"Masked {redacted_count} secret-looking value(s) "
-                            "before AI analysis"
-                        )
-                else:
-                    if redacted_count:
-                        output.info(
-                            f"Masked {redacted_count} secret-looking value(s) before AI analysis "
-                            f"(--no-redact to disable)"
-                        )
             else:
-                from docksec.redact import redact_content
-
                 ai_file_content, redacted_count = redact_content(ai_file_content)
-                if redacted_count:
-                    output.info(
-                        f"Masked {redacted_count} secret-looking value(s) before AI analysis "
-                        f"(--no-redact to disable)"
-                    )
+
+            if redacted_count:
+                output.info(
+                    f"Masked {redacted_count} secret-looking value(s) before AI analysis "
+                    f"(--no-redact to disable)"
+                )
 
         # Cap very large inputs to bound token usage; warn when anything is
         # dropped so a partial analysis is never mistaken for a full one.

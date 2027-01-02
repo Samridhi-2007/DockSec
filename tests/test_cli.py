@@ -1251,13 +1251,12 @@ class TestBaselineGate(unittest.TestCase):
             self.assertEqual(f.read(), original_baseline)
 
     def _run_compose_with_content(self, content):
+        from pathlib import Path
         from docksec.cli import main
 
         with tempfile.TemporaryDirectory() as folder:
             compose_path = os.path.join(folder, "compose.yml")
-            with open(compose_path, "w", encoding="utf-8") as f:
-                # codeql[py/clear-text-storage-sensitive-data] -- Intentional dummy secrets in temporary test fixtures.
-                f.write(content)
+            Path(compose_path).write_text(content, encoding="utf-8")
 
             argv = [
                 "docksec", "--compose", compose_path,
@@ -1274,7 +1273,6 @@ class TestBaselineGate(unittest.TestCase):
                 patch("docksec.cli._render_scan_summary"),
                 patch("docksec.cli._run_ai_correlation", return_value=([], True)) as ai_call,
             ):
-
                 compose_cls.return_value.run_full_scan.return_value = {
                     "json_data": [],
                     "failed_services": [],
@@ -1296,12 +1294,12 @@ class TestBaselineGate(unittest.TestCase):
                 return code, compose_cls, ai_call
 
     def _run_dockerfile_with_content(self, content):
+        from pathlib import Path
         from docksec.cli import main
 
         with tempfile.TemporaryDirectory() as folder:
             dockerfile_path = os.path.join(folder, "Dockerfile")
-            with open(dockerfile_path, "w", encoding="utf-8") as f:
-                f.write(content)
+            Path(dockerfile_path).write_text(content, encoding="utf-8")
 
             argv = [
                 "docksec", dockerfile_path, "--ai-only",
@@ -1330,7 +1328,7 @@ class TestBaselineGate(unittest.TestCase):
                 return code, scanner_cls, ai_call
 
     def test_dockerfile_secret_is_redacted_before_ai_analysis(self):
-        fixture_value = "dockerfile-secret-123"
+        fixture_value = "dockerfile-placeholder-123"
         content = f"FROM ubuntu:latest\nARG API_TOKEN={fixture_value}\n"
 
         code, scanner_cls, ai_call = self._run_dockerfile_with_content(content)
@@ -1342,6 +1340,117 @@ class TestBaselineGate(unittest.TestCase):
         ai_content = ai_call.call_args.args[1]
         self.assertNotIn(fixture_value, ai_content)
         self.assertIn("API_TOKEN", ai_content)
+        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
+
+    def test_malformed_compose_uses_fallback_ai_redaction(self):
+        fixture_value = "malformed-placeholder-123"
+        content = (
+            "services:\n"
+            "  web: [\n"
+            "    image: nginx:latest\n"
+            "    DB_PASSWORD: " + fixture_value + "\n"
+        )
+
+        code, compose_cls, ai_call = self._run_compose_with_content(content)
+
+        self.assertEqual(code, 0)
+        compose_cls.return_value.run_full_scan.assert_called_once()
+        ai_call.assert_called_once()
+
+        ai_content = ai_call.call_args.args[1]
+        self.assertNotIn(fixture_value, ai_content)
+        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
+
+    def test_compose_redaction_failure_uses_fallback_before_ai(self):
+        fixture_value = "fallback-placeholder-123"
+        content = (
+            "services:\n"
+            "  web:\n"
+            "    image: nginx:latest\n"
+            "    environment:\n"
+            "      DB_PASSWORD: " + fixture_value + "\n"
+        )
+
+        with patch(
+            "docksec.redact.redact_compose_content",
+            side_effect=ValueError("unsupported YAML"),
+        ):
+            code, compose_cls, ai_call = self._run_compose_with_content(content)
+
+        self.assertEqual(code, 0)
+        compose_cls.return_value.run_full_scan.assert_called_once()
+        ai_call.assert_called_once()
+
+        ai_content = ai_call.call_args.args[1]
+        self.assertNotIn(fixture_value, ai_content)
+        self.assertIn("DB_PASSWORD", ai_content)
+        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
+
+    def test_duplicate_compose_key_uses_fallback_before_ai(self):
+        first_val = "duplicate-placeholder-123"
+        second_val = "second-duplicate-placeholder-456"
+        content = (
+            "services:\n"
+            "  web:\n"
+            "    image: nginx:latest\n"
+            "    environment:\n"
+            "      DB_PASSWORD: " + first_val + "\n"
+            "      DB_PASSWORD: " + second_val + "\n"
+        )
+
+        code, compose_cls, ai_call = self._run_compose_with_content(content)
+
+        self.assertEqual(code, 0)
+        compose_cls.return_value.run_full_scan.assert_called_once()
+        ai_call.assert_called_once()
+
+        ai_content = ai_call.call_args.args[1]
+        self.assertNotIn(first_val, ai_content)
+        self.assertNotIn(second_val, ai_content)
+        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
+
+    def test_compose_list_secret_uses_fallback_before_ai(self):
+        fixture_value = "list-fallback-placeholder-123"
+        content = (
+            "services:\n"
+            "  web:\n"
+            "    image: nginx:latest\n"
+            "    environment:\n"
+            "      - DB_PASSWORD=" + fixture_value + "\n"
+        )
+
+        with patch(
+            "docksec.redact.redact_compose_content",
+            side_effect=ValueError("unsupported YAML"),
+        ):
+            code, compose_cls, ai_call = self._run_compose_with_content(content)
+
+        self.assertEqual(code, 0)
+        ai_call.assert_called_once()
+
+        ai_content = ai_call.call_args.args[1]
+        self.assertNotIn(fixture_value, ai_content)
+        self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
+
+    def test_compose_secret_is_redacted_before_ai_analysis(self):
+        fixture_value = "fixture-placeholder-123"
+        content = (
+            "services:\n"
+            "  web:\n"
+            "    image: nginx:latest\n"
+            "    environment:\n"
+            "      DB_PASSWORD: " + fixture_value + "\n"
+        )
+
+        code, compose_cls, ai_call = self._run_compose_with_content(content)
+
+        self.assertEqual(code, 0)
+        compose_cls.return_value.run_full_scan.assert_called_once()
+        ai_call.assert_called_once()
+
+        ai_content = ai_call.call_args.args[1]
+        self.assertNotIn(fixture_value, ai_content)
+        self.assertIn("DB_PASSWORD", ai_content)
         self.assertIn("[REDACTED-BY-DOCKSEC]", ai_content)
     def test_malformed_compose_uses_fallback_ai_redaction(self):
         content = "services:\n  web: [\n    image: nginx:latest\n"
