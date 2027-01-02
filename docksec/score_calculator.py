@@ -62,8 +62,9 @@ logger = get_custom_logger(__name__)
 #  18: plaintext secrets in the build args of a compose service are scored like
 #      those in its environment
 #  19: Docker socket mount detection inspects only the host source path and
-#      recognizes rootless socket paths while ignoring container destinations
-#      and unresolvable relative/variable guesses
+#      recognizes rootless socket paths while ignoring container destinations;
+#      short-syntax volume splitting preserves balanced ${...} interpolations
+#      and Windows drive letters without moving sensitive-host-mount results
 #
 # Priority tiers are not a scoring input: EPSS and CISA KEV annotation run
 # before scoring in the CLI and set Priority (KEV forces Fix Now), but the

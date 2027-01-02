@@ -2087,9 +2087,10 @@ def test_parse_volume_consumers_with_interpolations_and_modes(tmp_path):
         _sensitive_host_mounts,
     )
 
-    # Unbalanced ${ falls back to standard colon splitting so source/target stay separated
+    # Unbalanced ${ falls back to standard colon splitting and still catches a following socket segment
     assert _parse_volume("${UNCLOSED:/var/run/docker.sock:/s") == ("${UNCLOSED", False)
-    assert not _mounts_docker_socket("${UNCLOSED:/var/run/docker.sock:/s")
+    assert _mounts_docker_socket("${UNCLOSED:/var/run/docker.sock:/s")
+    assert not _mounts_docker_socket("${UNCLOSED:/tmp/harmless:/var/run/docker.sock")
     assert _sensitive_host_mounts({"volumes": ["${UNCLOSED:/etc:/e:ro"]}) == []
 
     # Windows drive letters stay intact as the host source

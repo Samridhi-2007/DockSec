@@ -371,6 +371,9 @@ def _mounts_docker_socket(entry) -> bool:
             var_name = var_prefix.group(1) or var_prefix.group(2)
             suffix = var_prefix.group(3)
             if suffix is None:
+                # Deliberate conservative heuristic: bare variables like $DOCKER_SOCK or
+                # ${DOCKER_HOST_SOCK} have no path value statically, so match only names
+                # explicitly naming a Docker socket (unlike arbitrary ${DIR}/docker.sock).
                 upper = var_name.upper()
                 return "DOCKER" in upper and upper.endswith(("SOCK", "SOCKET"))
             norm_suffix = posixpath.normpath(suffix.lstrip("/"))
@@ -388,7 +391,15 @@ def _mounts_docker_socket(entry) -> bool:
 
         return False
 
-    return is_socket_source(source)
+    if is_socket_source(source):
+        return True
+    # Under a malformed unclosed interpolation (e.g. "${UNCLOSED:/var/run/docker.sock:/s"),
+    # fall back to inspecting the next colon segment when a target still follows.
+    if isinstance(entry, str) and "${" in source and "}" not in source:
+        parts = _split_short_volume(entry.strip())
+        if len(parts) >= 3:
+            return is_socket_source(parts[1].strip())
+    return False
 
 
 def _is_sensitive_host_path(source: str) -> bool:
