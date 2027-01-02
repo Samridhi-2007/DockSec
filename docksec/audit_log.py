@@ -278,6 +278,7 @@ _KNOWN_AUDIT_IDS = frozenset(
         "image-unsigned",
         # Completeness gap codes
         "dockerfile_scanner_failed",
+        "compose_build_not_scanned",
         "compose_dockerfile_not_found",
         "compose_service_scan_failed",
         "eol_lookup_failed",
@@ -508,14 +509,26 @@ def _sanitize_error(error: Optional[str]) -> Optional[str]:
     text = _bounded_text(error)
     # Composed errors join a category and the audit-write failure with
     # '; ' - sanitize each part and keep the known ones.
+    split_parts = text.split("; ")
     parts = []
-    for part in text.split("; "):
-        part = part.strip()
+    index = 0
+    while index < len(split_parts):
+        part = split_parts[index].strip()
         if part in _KNOWN_ERRORS:
             parts.append(part)
         elif part.startswith("Audit log write failed"):
-            match = re.search(r"exit code (\d+)", part)
-            suffix = f"; run finished with exit code {match.group(1)}" if match else ""
+            match = re.search(r"exit code ([0-9]{1,3})\b", part)
+            suffix = ""
+            if match:
+                suffix = f"; run finished with exit code {match.group(1)}"
+            elif index + 1 < len(split_parts):
+                next_match = re.fullmatch(
+                    r"run finished with exit code ([0-9]{1,3})",
+                    split_parts[index + 1].strip(),
+                )
+                if next_match:
+                    suffix = f"; run finished with exit code {next_match.group(1)}"
+                    index += 1
             type_match = re.search(r"\(([A-Za-z_][A-Za-z0-9_]*)\)", part)
             safe = _safe_exception_type(type_match.group(1)) if type_match else None
             kind = f" ({safe})" if safe else ""
@@ -536,6 +549,7 @@ def _sanitize_error(error: Optional[str]) -> Optional[str]:
             parts.append("One or more services could not be scanned")
         elif part.startswith("No ") and part.endswith("content found."):
             parts.append("No input content found")
+        index += 1
     if parts:
         return "; ".join(dict.fromkeys(parts))
     return "Run failed (details omitted from audit record)"
@@ -765,7 +779,9 @@ class AuditAppendError(OSError):
         self.close_failed = close_failed
 
 
-def _open_audit_file(path: str) -> int:
+def _open_audit_file(
+    path: str, *, create: bool = True, nofollow: bool = False
+) -> int:
     """Open ``path`` for appending, rejecting non-regular files.
 
     ``O_NONBLOCK`` keeps a FIFO with no reader from hanging the run
@@ -773,11 +789,18 @@ def _open_audit_file(path: str) -> int:
     such as /dev/null (where the record would silently vanish while
     the run exits 0) and anything else that is not a regular file.
     The check runs on the opened descriptor, so a symlink swapped
-    in after an earlier check is still caught. Read-write is tried
+    in after an earlier check is still caught. When appending to a
+    previously validated file, callers pass ``create=False`` and
+    ``nofollow=True`` so a dangling symlink cannot create an arbitrary
+    target file before the identity check runs. Read-write is tried
     first so the trailing-newline check can read the last byte; a
     write-only file falls back to write-only.
     """
-    flags = os.O_APPEND | os.O_CREAT | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+    if create:
+        flags |= os.O_CREAT
+    if nofollow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, os.O_RDWR | flags, 0o600)
     except PermissionError:
@@ -942,7 +965,23 @@ def append_record(
     complete = False
     primary: Optional[AuditAppendError] = None
     try:
-        fd = _open_audit_file(path)
+        try:
+            fd = _open_audit_file(
+                path,
+                create=expected_identity is None,
+                nofollow=expected_identity is not None,
+            )
+        except OSError as exc:
+            if expected_identity is not None and exc.errno in (
+                errno.ELOOP,
+                errno.ENOENT,
+            ):
+                raise AuditAppendError(
+                    "audit log file changed identity since it was validated; "
+                    "refusing to append",
+                    bytes_written=0,
+                ) from exc
+            raise
         if expected_identity is not None and _identity(fd) != tuple(expected_identity):
             raise AuditAppendError(
                 "audit log file changed identity since it was validated; "

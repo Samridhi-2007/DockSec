@@ -222,7 +222,7 @@ class TestConfig(unittest.TestCase):
 
 
 class TestDocksecConfigResultsDir(unittest.TestCase):
-    """Building the config must not create a folder, so a read-only working directory works."""
+    """Building or importing config must not create folders, so read-only environments work."""
 
     def test_from_env_does_not_create_the_results_dir(self):
         import tempfile
@@ -233,6 +233,69 @@ class TestDocksecConfigResultsDir(unittest.TestCase):
             with patch.dict(os.environ, {"DOCKSEC_RESULTS_DIR": results}):
                 DocksecConfig.from_env()
             self.assertFalse(os.path.exists(results))
+
+    def test_importing_config_does_not_create_results_dir(self):
+        import importlib
+        import tempfile
+        import docksec.config as config_mod
+
+        with tempfile.TemporaryDirectory() as folder:
+            results = os.path.join(folder, "custom_results")
+            try:
+                with patch.dict(os.environ, {"DOCKSEC_RESULTS_DIR": results}):
+                    importlib.reload(config_mod)
+                self.assertEqual(config_mod.RESULTS_DIR, results)
+                self.assertFalse(os.path.exists(results))
+            finally:
+                importlib.reload(config_mod)
+
+    def test_importing_config_succeeds_when_filesystem_is_read_only(self):
+        import importlib
+        import docksec.config as config_mod
+
+        try:
+            with patch("os.makedirs", side_effect=PermissionError("Read-only file system")):
+                importlib.reload(config_mod)
+        finally:
+            importlib.reload(config_mod)
+
+    def test_empty_results_dir_env_falls_back_to_default(self):
+        import importlib
+        import docksec.config as config_mod
+
+        try:
+            with patch.dict(os.environ, {"DOCKSEC_RESULTS_DIR": ""}):
+                importlib.reload(config_mod)
+            self.assertEqual(config_mod.RESULTS_DIR, config_mod.DEFAULT_RESULTS_DIR)
+        finally:
+            importlib.reload(config_mod)
+
+    def test_default_severity_accepts_and_normalizes_case(self):
+        from docksec.config_manager import DocksecConfig
+
+        cfg = DocksecConfig(default_severity="critical, high")
+        self.assertEqual(cfg.default_severity, "CRITICAL,HIGH")
+
+        with patch.dict(os.environ, {"DOCKSEC_DEFAULT_SEVERITY": "low,medium"}):
+            env_cfg = DocksecConfig.from_env()
+        self.assertEqual(env_cfg.default_severity, "LOW,MEDIUM")
+
+        for bad in ("invalid", "", "high, "):
+            with self.subTest(default_severity=bad):
+                with self.assertRaises(ValueError):
+                    DocksecConfig(default_severity=bad)
+
+    def test_timeout_docker_scout_must_be_positive(self):
+        from docksec.config_manager import DocksecConfig
+
+        for bad in (0, -5):
+            with self.subTest(timeout_docker_scout=bad):
+                with self.assertRaises(ValueError):
+                    DocksecConfig(timeout_docker_scout=bad)
+
+        with patch.dict(os.environ, {"DOCKSEC_TIMEOUT_DOCKER_SCOUT": "-1"}):
+            with self.assertRaises(ValueError):
+                DocksecConfig.from_env()
 
 
 if __name__ == '__main__':
