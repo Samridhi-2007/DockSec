@@ -1192,17 +1192,16 @@ def _main_impl(audit_state: _AuditState) -> int:
 
         # Cap very large inputs to bound token usage; warn when anything is
         # dropped so a partial analysis is never mistaken for a full one.
-        if ai_file_content is not None:
-            if run_compose_analysis:
-                capped = truncate_dockerfile(ai_file_content, max_lines=600, max_chars=24000)
-            else:
-                capped = truncate_dockerfile(ai_file_content, max_lines=400, max_chars=16000)
-            if capped != ai_file_content:
-                output.warn(
-                    f"{ai_file_type} is very large; AI analysis covers only the first part "
-                    f"of the file. Scanner results are unaffected."
-                )
-            ai_file_content = capped
+        if run_compose_analysis:
+            capped = truncate_dockerfile(ai_file_content, max_lines=600, max_chars=24000)
+        else:
+            capped = truncate_dockerfile(ai_file_content, max_lines=400, max_chars=16000)
+        if capped != ai_file_content:
+            output.warn(
+                f"{ai_file_type} is very large; AI analysis covers only the first part "
+                f"of the file. Scanner results are unaffected."
+            )
+        ai_file_content = capped
 
     # Run the scanner tool
     scan_ok = None  # None = scan not run, True = success, False = failed

@@ -989,3 +989,29 @@ def test_redacts_two_secrets_on_same_line():
     assert count == 2
     assert "first_secret" not in text
     assert "second_secret" not in text
+
+
+def test_compose_redacts_alias_to_non_secret_anchor_and_merge_keys():
+    content = (
+        "x-defaults: &defaults\n"
+        "  API_TOKEN: token_in_merge\n"
+        "x-shared: &shared_val shared_secret_val\n"
+        "services:\n"
+        "  web:\n"
+        "    <<: *defaults\n"
+        "    DB_PASSWORD: *shared_val\n"
+    )
+    redacted, count = redact_compose_content(content)
+    assert "token_in_merge" not in redacted
+    assert "shared_secret_val" not in redacted
+    assert "*defaults" in redacted
+    assert "*shared_val" in redacted
+    assert count == 2
+
+
+def test_fallback_redacts_flow_style_compose_mapping():
+    text, count = redact_content("environment: {DB_PASSWORD: hunter2, APP: demo}\n")
+    assert count == 1
+    assert "hunter2" not in text
+    assert "APP: demo" in text
+    assert REDACTED in text

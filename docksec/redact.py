@@ -422,9 +422,14 @@ _SHELL_REFERENCE = re.compile(r"\$(?:\w+|\{\w+\}|\(\s*cat\s+[\w./-]+\s*\))")
 
 
 def _is_placeholder(value: str) -> bool:
-    """Interpolations and empty values carry no secret material."""
+    """Interpolations, empty values, and already-redacted markers carry no secret material."""
     stripped = value.strip().strip("\"'")
-    return not stripped or _PURE_REFERENCE.fullmatch(stripped) is not None
+    return (
+        not stripped
+        or REDACTED in stripped
+        or stripped.startswith("__DOCKSEC_ALIAS_")
+        or _PURE_REFERENCE.fullmatch(stripped) is not None
+    )
 
 
 def _is_argument_placeholder(value: str) -> bool:
@@ -513,7 +518,7 @@ def has_url_password(value: str) -> bool:
 
 
 def _compose_yaml_helpers():
-    """Lazily import ruamel.yaml so non-Compose redaction works without it."""
+    """Import ruamel.yaml (declared in pyproject.toml core dependencies)."""
     from ruamel.yaml import YAML
     from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
     from ruamel.yaml.scanner import RoundTripScanner
@@ -564,9 +569,11 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
 
     Credential-bearing mapping keys (such as ``auth`` or ``credentials``)
     propagate ``secret_context`` fail-closed across their nested scalars,
-    while non-secret mappings remain visible. YAML aliases are preserved, and
-    a second regex pass catches inline flags or URL passwords in non-secret
-    fields. Raises ``ValueError`` when YAML is malformed or ambiguous.
+    while non-secret mappings remain visible. YAML anchors, aliases, and
+    merge keys (``<<: *anchor``) are resolved so aliases to secret-bearing
+    anchors are redacted at their anchor definition while valid alias syntax
+    is preserved. An unconditional second regex pass catches any remaining
+    secrets on the same line or in non-secret fields.
     """
     try:
         (
@@ -589,11 +596,11 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     replacements = []
     known_secrets = set()
     secret_lines = set()
-    protected_lines = {
-        token.start_mark.line
-        for token in tokens
-        if token.__class__.__name__ == "AliasToken"
-    }
+    anchors = {}
+    redacted_node_ids = set()
+    alias_tokens = [
+        token for token in tokens if token.__class__.__name__ == "AliasToken"
+    ]
 
     scalar_tokens = {
         token.start_mark.index: token
@@ -619,18 +626,20 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
         token = candidates[0]
         return token.start_mark.index, token.end_mark.index
 
-    def add_replacement(start, end, secret, yaml_scalar=False):
+    def add_replacement(start, end, secret, yaml_scalar=False, node=None):
         if start >= end:
             return
+        if node is not None:
+            if id(node) in redacted_node_ids:
+                return
+            redacted_node_ids.add(id(node))
         replacement = REDACTED
         if yaml_scalar:
             raw = content[start:end]
             quote = raw[0] if raw.startswith(("'", '"')) and raw.endswith(raw[0]) else '"'
             replacement = f"{quote}{REDACTED}{quote}"
         replacements.append((start, end, replacement))
-        line_no = content.count("\n", 0, start)
-        secret_lines.add(line_no)
-        protected_lines.add(line_no)
+        secret_lines.add(content.count("\n", 0, start))
         if secret:
             known_secrets.add(secret)
 
@@ -642,7 +651,7 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
         if secret_key:
             if _is_placeholder(value):
                 return
-            add_replacement(start, end, value, yaml_scalar=True)
+            add_replacement(start, end, value, yaml_scalar=True, node=node)
             return
 
         if assignment:
@@ -658,11 +667,11 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
                     quote_offset = 1 if node.style in ("'", '"') else 0
                     value_start += quote_offset + len(match.group(1)) + 1
                     value_end = end - quote_offset
-                    add_replacement(value_start, value_end, secret)
+                    add_replacement(value_start, value_end, secret, node=node)
                     return
 
         if _PRIVATE_KEY_BLOCK.search(value):
-            add_replacement(start, end, value, yaml_scalar=True)
+            add_replacement(start, end, value, yaml_scalar=True, node=node)
             return
 
         updated = value
@@ -675,37 +684,68 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
         )
 
         if updated != value:
-            add_replacement(start, end, value, yaml_scalar=True)
+            add_replacement(start, end, value, yaml_scalar=True, node=node)
+
+    def index_anchors(node):
+        anchor = getattr(node, "anchor", None)
+        if anchor:
+            anchors[anchor] = node
+        if isinstance(node, MappingNode):
+            for k, v in node.value:
+                index_anchors(k)
+                index_anchors(v)
+        elif isinstance(node, SequenceNode):
+            for item in node.value:
+                index_anchors(item)
+
+    def resolve_node(node):
+        if node.__class__.__name__ == "AliasNode":
+            target_name = getattr(node, "value", None) or getattr(node, "anchor", None)
+            return anchors.get(target_name)
+        return node
 
     def walk(node, secret_context=False):
+        resolved = resolve_node(node)
+        if resolved is None:
+            return
+        node = resolved
+
         if isinstance(node, MappingNode):
             for key, value in node.value:
+                resolved_key = resolve_node(key)
+                is_merge_key = (
+                    isinstance(resolved_key, ScalarNode)
+                    and str(resolved_key.value) == "<<"
+                )
+                if is_merge_key:
+                    walk(value, secret_context=secret_context)
+                    continue
+
                 key_is_secret = secret_context or (
-                    isinstance(key, ScalarNode)
-                    and is_redactable_env_key(str(key.value))
+                    isinstance(resolved_key, ScalarNode)
+                    and is_redactable_env_key(str(resolved_key.value))
                 )
 
-                if isinstance(value, ScalarNode):
-                    inspect_scalar(value, secret_key=key_is_secret)
-                elif isinstance(value, (MappingNode, SequenceNode)):
-                    walk(value, secret_context=key_is_secret)
-                elif value.__class__.__name__ == "AliasNode":
-                    protected_lines.add(content.count("\n", 0, value.start_mark.index))
+                resolved_val = resolve_node(value)
+                if isinstance(resolved_val, ScalarNode):
+                    inspect_scalar(resolved_val, secret_key=key_is_secret)
+                elif isinstance(resolved_val, (MappingNode, SequenceNode)):
+                    walk(resolved_val, secret_context=key_is_secret)
 
         elif isinstance(node, SequenceNode):
             for child in node.value:
-                if isinstance(child, ScalarNode):
+                resolved_child = resolve_node(child)
+                if isinstance(resolved_child, ScalarNode):
                     inspect_scalar(
-                        child,
+                        resolved_child,
                         secret_key=secret_context,
                         assignment=not secret_context,
                     )
-                elif child.__class__.__name__ == "AliasNode":
-                    protected_lines.add(content.count("\n", 0, child.start_mark.index))
-                else:
-                    walk(child, secret_context=secret_context)
+                elif isinstance(resolved_child, (MappingNode, SequenceNode)):
+                    walk(resolved_child, secret_context=secret_context)
 
     try:
+        index_anchors(root)
         walk(root)
 
         for start, end in comments:
@@ -741,19 +781,23 @@ def redact_compose_content(content: str) -> Tuple[str, int]:
     except Exception as exc:
         raise ValueError("Cannot safely redact Compose YAML") from exc
 
-    # Second pass over lines not already handled as YAML scalars/aliases so
-    # inline flags (--password=...) or URL credentials in non-secret fields are caught.
-    extra_count = 0
-    final_lines = []
-    for idx, line in enumerate(result.split("\n")):
-        if idx in protected_lines:
-            final_lines.append(line)
-        else:
-            masked_line, line_count = redact_content(line)
-            final_lines.append(masked_line)
-            extra_count += line_count
+    # Shield exact *alias references on `result` so the unconditional second
+    # regex pass redacts neighboring entries and comments on the same line
+    # without corrupting YAML alias syntax.
+    sentinels = {}
+    _ALIAS_REF = re.compile(r"(?<!\S)\*[A-Za-z_][A-Za-z0-9_.-]*")
 
-    return "\n".join(final_lines), len(replacements) + extra_count
+    def _shield_alias(match: re.Match) -> str:
+        token_key = f"__DOCKSEC_ALIAS_{len(sentinels)}__"
+        sentinels[token_key] = match.group(0)
+        return token_key
+
+    shielded = _ALIAS_REF.sub(_shield_alias, result)
+    shielded, extra_count = redact_content(shielded)
+    for token_key, alias_literal in sentinels.items():
+        shielded = shielded.replace(token_key, alias_literal)
+
+    return shielded, len(replacements) + extra_count
 
 
 def redact_content(content: str) -> Tuple[str, int]:
@@ -783,6 +827,28 @@ def redact_content(content: str) -> Tuple[str, int]:
         return match.group(0)
 
     content = _ENV_SPACE.sub(_sub_env_space, content)
+
+    _FLOW_BRACE = re.compile(r"(?<!\$)\{([^{}\n]+)\}")
+    _FLOW_ITEM = re.compile(
+        r"(?P<lead>(?:^|,)\s*)(?P<quote>[\"']?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)(?P=quote)"
+        r"(?P<sep>\s*:\s*)(?P<val>\"[^\"]*\"|'[^']*'|[^,}\s#\"']+)"
+    )
+
+    def _sub_flow_item(match: re.Match) -> str:
+        nonlocal count
+        if is_redactable_env_key(match.group("key")) and not _is_placeholder(match.group("val")):
+            count += 1
+            return f"{match.group('lead')}{match.group('quote')}{match.group('key')}{match.group('quote')}{match.group('sep')}{REDACTED}"
+        return match.group(0)
+
+    def _sub_flow_brace(match: re.Match) -> str:
+        inner = match.group(1)
+        if ":" not in inner or REDACTED in inner:
+            return match.group(0)
+        return "{" + _FLOW_ITEM.sub(_sub_flow_item, inner) + "}"
+
+    if "{" in content and "}" in content:
+        content = _FLOW_BRACE.sub(_sub_flow_brace, content)
 
     source_lines = content.split("\n")
     index = 0
